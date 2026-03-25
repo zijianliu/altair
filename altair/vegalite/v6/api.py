@@ -38,10 +38,7 @@ from .schema.core import (
     VariableParameter,
 )
 
-if sys.version_info >= (3, 15):
-    from typing import TypedDict
-else:
-    from typing_extensions import TypedDict
+from typing_extensions import TypedDict
 if sys.version_info >= (3, 12):
     from typing import Protocol, TypeAliasType, runtime_checkable
 else:
