@@ -5134,23 +5134,62 @@ _Parameter: TypeAlias = (
 )
 
 
+# -------------------------------------------------------------------------
+# Parameter dictionary manipulation helper functions
+# -------------------------------------------------------------------------
 def _viewless_dict(param: _Parameter) -> dict[str, Any]:
+    """Convert parameter to dict without 'views' key for comparison purposes."""
     d = param.to_dict()
     d.pop("views", None)
     return d
 
 
+def _get_chart_name(obj: Any) -> str:
+    """Safely get the name attribute from an object, handling Undefined values."""
+    return obj.name if obj.name is not Undefined else ""
+
+
+# -------------------------------------------------------------------------
+# Subchart naming helper functions
+# -------------------------------------------------------------------------
 def _needs_name(subchart: ChartType) -> bool:
-    # Only `Chart` objects need a name
-    if (subchart.name is not Undefined) or (not isinstance(subchart, Chart)):
+    """Determine if a subchart needs a name assigned.
+
+    Only Chart objects with non-variable parameters need names.
+    Charts that already have names or are not Chart types return False.
+    """
+    if subchart.name is not Undefined or not isinstance(subchart, Chart):
         return False
 
-    # Variable parameters won't receive a views property.
+    # No params = no need for name
+    if utils.is_undefined(subchart.params):
+        return False
+
+    # Variable parameters won't receive a views property
     return not all(isinstance(p, core.VariableParameter) for p in subchart.params)
 
 
-# Convert SelectionParameters to TopLevelSelectionParameters with a views property.
+def _view_base_for_chart(obj: Any) -> str:
+    """Return a base view name for a chart/layer (for building position-based names).
+
+    Strips any trailing numeric suffix (like "_0", "_1") from the name.
+    """
+    name = _get_chart_name(obj)
+    parts = name.rsplit("_", 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        return parts[0] or name
+    return name
+
+
+# -------------------------------------------------------------------------
+# Parameter lifting/conversion helper functions
+# -------------------------------------------------------------------------
 def _prepare_to_lift(param: _Parameter) -> _Parameter:
+    """Prepare a parameter for lifting to parent chart.
+
+    Convert SelectionParameters to TopLevelSelectionParameters with a views property,
+    and ensure views list is initialized if needed.
+    """
     param = param.copy()
 
     if isinstance(param, core.VariableParameter):
@@ -5165,154 +5204,191 @@ def _prepare_to_lift(param: _Parameter) -> _Parameter:
     return param
 
 
+# -------------------------------------------------------------------------
+# Parameter deduplication helper functions
+# -------------------------------------------------------------------------
+def _has_params(subchart: ChartType) -> bool:
+    """Check if a subchart has parameters defined."""
+    return hasattr(subchart, "params") and not utils.is_undefined(subchart.params)
+
+
+def _should_keep_param(
+    param: _Parameter, param_dict: dict[str, Any], found_params: list[dict[str, Any]]
+) -> bool:
+    """Determine if a parameter should be kept (not a duplicate).
+
+    Variable parameters are always kept. Selection parameters are kept only if
+    their viewless dict hasn't been seen before.
+    """
+    if isinstance(param, core.VariableParameter):
+        return True
+    return param_dict not in found_params
+
+
 def _remove_duplicate_params(layer: list[ChartType]) -> list[ChartType]:
+    """Remove duplicate selection parameters from subcharts.
+
+    Ensures the same selection parameter doesn't appear twice across the layer.
+    Variable parameters are preserved as-is.
+    """
     subcharts = [subchart.copy() for subchart in layer]
-    found_params = []
+    found_params: list[dict[str, Any]] = []
 
     for subchart in subcharts:
-        if (not hasattr(subchart, "params")) or (utils.is_undefined(subchart.params)):
+        if not _has_params(subchart):
             continue
 
         params: list[_Parameter] = []
 
-        # Ensure the same selection parameter doesn't appear twice
         for param in subchart.params:
-            if isinstance(param, core.VariableParameter):
-                params.append(param)
-                continue
-
             p = param.copy()
             pd = _viewless_dict(p)
 
-            if pd not in found_params:
+            if _should_keep_param(param, pd, found_params):
                 params.append(p)
-                found_params.append(pd)
+                if not isinstance(param, core.VariableParameter):
+                    found_params.append(pd)
 
-        if len(params) == 0:
-            subchart.params = Undefined
-        else:
-            subchart.params = params
+        subchart.params = params if params else Undefined
 
     return subcharts
 
 
-def _view_base_for_chart(obj: Any) -> str:
-    """Return a base view name for a chart/layer (for building position-based names)."""
-    name = obj.name
-    parts = name.rsplit("_", 1)
-    if len(parts) == 2 and parts[1].isdigit():
-        return parts[0] or name
-    return name
-
-
-def _view_name_for_param(subchart: ChartType, is_concat: bool) -> str:
-    """View name for this subchart to add to a param's views."""
-    if isinstance(subchart, Chart):
-        return subchart.name
-    if is_concat and isinstance(subchart, FacetChart):
-        spec = subchart.spec
-        if isinstance(spec, Chart):
-            return spec.name
-        if isinstance(spec, LayerChart) and spec.layer:
-            return spec.layer[0].name
+# -------------------------------------------------------------------------
+# View name resolution helper functions
+# -------------------------------------------------------------------------
+def _extract_view_name_from_spec(spec: Any) -> str:
+    """Extract view name from a spec (Chart or LayerChart)."""
+    if isinstance(spec, Chart):
+        return spec.name
+    if isinstance(spec, LayerChart) and spec.layer:
+        return spec.layer[0].name
     return ""
 
 
-def _combine_subchart_params(  # noqa: C901
-    params: Optional[Sequence[_Parameter]], subcharts: list[ChartType]
-) -> tuple[Optional[Sequence[_Parameter]], list[ChartType]]:
-    if utils.is_undefined(params):
-        params = []
-    # List of triples related to params, (param, dictionary minus views, views)
-    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]] = []
+def _view_name_for_param(subchart: ChartType, is_concat: bool) -> str:
+    """Get the view name for this subchart to add to a parameter's views."""
+    if isinstance(subchart, Chart):
+        return subchart.name
+    if is_concat and isinstance(subchart, FacetChart):
+        return _extract_view_name_from_spec(subchart.spec)
+    return ""
 
-    # Put parameters already found into `param_info`. Copy each param's views so we can
-    # mutate the list in the MERGE branch and so no two entries share the same list.
+
+# -------------------------------------------------------------------------
+# Parameter processing helper functions
+# -------------------------------------------------------------------------
+def _init_param_info(
+    params: Sequence[_Parameter],
+) -> list[tuple[_Parameter, dict[str, Any], list[str]]]:
+    """Initialize parameter info list with existing params.
+
+    Returns list of (param, param_dict_without_views, views_list) tuples.
+    """
+    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]] = []
     for param in params:
         p = _prepare_to_lift(param)
-        views = (
-            []
-            if isinstance(p, core.VariableParameter)
-            else list(p.views)
-            if p.views
-            else []
-        )
+        views = _get_param_views(p)
         param_info.append((p, _viewless_dict(p), views))
+    return param_info
+
+
+def _get_param_views(param: _Parameter) -> list[str]:
+    """Get views list from a parameter, handling different parameter types."""
+    if isinstance(param, core.VariableParameter):
+        return []
+    return list(param.views) if param.views else []
+
+
+def _assign_subchart_names(subcharts: list[ChartType], is_concat: bool) -> None:
+    """Assign unique names to subcharts that need them."""
+    for i, subchart in enumerate(subcharts):
+        if _needs_name(subchart):
+            base_name = subchart._get_view_hash_name()
+            subchart.name = f"{base_name}_{i}"
+
+        # In concat, FacetCharts get the same content-hash view name;
+        # disambiguate by position.
+        if is_concat and isinstance(subchart, FacetChart):
+            _disambiguate_facet_chart_name(subchart.spec, i)
+
+
+def _disambiguate_facet_chart_name(spec: ChartType, index: int) -> None:
+    """Disambiguate names within a FacetChart for concatenation."""
+    if isinstance(spec, LayerChart) and spec.layer:
+        spec.layer[0].name = f"{_view_base_for_chart(spec.layer[0])}_{index}"
+    elif isinstance(spec, Chart):
+        spec.name = f"{_view_base_for_chart(spec)}_{index}"
+
+
+def _process_subchart_param(
+    subchart: ChartType,
+    param: _Parameter,
+    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]],
+    is_concat: bool,
+) -> None:
+    """Process a single parameter from a subchart, merging or appending to param_info."""
+    p = _prepare_to_lift(param)
+    pd = _viewless_dict(p)
+
+    dlist = [d for _, d, _ in param_info]
+    found = pd in dlist
+
+    if isinstance(p, core.VariableParameter):
+        if not found:
+            param_info.append((p, pd, []))
+        return
+
+    # Handle TopLevelSelectionParameter
+    view_to_add = _view_name_for_param(subchart, is_concat)
+    # MERGE: start from param's views; APPEND: start from [] so we don't pull in another param's views.
+    views_after = list(p.views or []) if found else []
+    if view_to_add and view_to_add not in views_after:
+        views_after.append(view_to_add)
+
+    if found:
+        merge_idx = dlist.index(pd)
+        _, _, old_views = param_info[merge_idx]
+        new_views = [v for v in views_after if v not in old_views]
+        old_views += new_views
+    else:
+        param_info.append((p, pd, views_after))
+
+
+def _finalize_params(
+    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]],
+) -> Optional[Sequence[_Parameter]]:
+    """Finalize parameters by setting views and converting to output format."""
+    for p, _, v in param_info:
+        if v:
+            p.views = v
+
+    subparams = [p for p, _, _ in param_info]
+    return subparams if subparams else Undefined
+
+
+def _combine_subchart_params(
+    params: Optional[Sequence[_Parameter]], subcharts: list[ChartType]
+) -> tuple[Optional[Sequence[_Parameter]], list[ChartType]]:
+    """Combine parameters from subcharts, deduplicating as needed."""
+    params_list = list(params) if params and not utils.is_undefined(params) else []
+    param_info = _init_param_info(params_list)
 
     subcharts = [subchart.copy() for subchart in subcharts]
     is_concat = len(subcharts) > 1
 
-    for i, subchart in enumerate(subcharts):
-        if (not hasattr(subchart, "params")) or (utils.is_undefined(subchart.params)):
+    _assign_subchart_names(subcharts, is_concat)
+
+    for subchart in subcharts:
+        if not hasattr(subchart, "params") or utils.is_undefined(subchart.params):
             continue
 
-        if _needs_name(subchart):
-            # For concatenated charts, we need unique names even for identical charts
-            # Use the hash as a base but append the position to ensure uniqueness
-            base_name = subchart._get_view_hash_name()
-            subchart.name = f"{base_name}_{i}"
-
-        # In concat, FacetCharts get the same content-hash view name; disambiguate by position.
-        if is_concat and isinstance(subchart, FacetChart):
-            spec = subchart.spec
-            subchart.spec = spec.copy(deep=True)
-            spec = subchart.spec
-            if isinstance(spec, LayerChart) and spec.layer:
-                spec.layer[0].name = f"{_view_base_for_chart(spec.layer[0])}_{i}"
-            elif isinstance(spec, Chart):
-                spec.name = f"{_view_base_for_chart(spec)}_{i}"
-
         for param in subchart.params:
-            p = _prepare_to_lift(param)
-            pd = _viewless_dict(p)
-
-            dlist = [d for _, d, _ in param_info]
-            found = pd in dlist
-
-            if isinstance(p, core.VariableParameter) and found:
-                continue
-
-            if isinstance(p, core.VariableParameter) and not found:
-                param_info.append((p, pd, []))
-                continue
-
-            # At this stage in the loop, p must be a TopLevelSelectionParameter.
-            # Get this subchart's view name from the subchart only (not p.views: params can share lists).
-            view_to_add = _view_name_for_param(subchart, is_concat)
-            # MERGE: start from param's views; APPEND: start from [] so we don't pull in another param's views.
-            views_after = list(p.views or []) if found else []
-            if view_to_add and view_to_add not in views_after:
-                views_after.append(view_to_add)
-
-            if found:
-                merge_idx = dlist.index(pd)
-                _, _, old_views = param_info[merge_idx]
-                new_views = [v for v in views_after if v not in old_views]
-                old_views += new_views
-
-                # Warn when parameters get deduplicated
-                warnings.warn(
-                    "Automatically deduplicated selection parameter with identical configuration. "
-                    "If you want independent parameters, explicitly name them differently (e.g., "
-                    "name='param1', name='param2'). See https://github.com/vega/altair/issues/3891",
-                    category=UserWarning,
-                    stacklevel=5,
-                )
-            else:
-                param_info.append((p, pd, views_after))
+            _process_subchart_param(subchart, param, param_info, is_concat)
 
         subchart.params = Undefined
 
-    for p, _, v in param_info:
-        if len(v) > 0:
-            p.views = v
-
-    subparams: Any = [p for p, _, _ in param_info]
-
-    if len(subparams) == 0:
-        subparams = Undefined
-
-    return subparams, subcharts
+    return _finalize_params(param_info), subcharts
 
 
 def _get_repeat_strings(
@@ -5383,19 +5459,91 @@ def _repeat_names(
     return params_named
 
 
-def _remove_layer_props(  # noqa: C901
+# -------------------------------------------------------------------------
+# Layer property management helper functions
+# -------------------------------------------------------------------------
+def _get_subchart_prop(subchart: ChartType, prop: str) -> Any:
+    """Get a property value from a subchart, handling KeyError for UnitSpec cases."""
+    try:
+        return subchart[prop]
+    except KeyError:
+        return Undefined
+
+
+def _remove_subchart_prop(subchart: ChartType, prop: str) -> ChartType:
+    """Remove a property from a subchart if it exists.
+
+    If subchart is a UnitSpec, subchart["height"] raises a KeyError which is handled gracefully.
+    """
+    try:
+        if subchart[prop] is not Undefined:
+            subchart = subchart.copy()
+            subchart[prop] = Undefined
+    except KeyError:
+        pass
+    return subchart
+
+
+def _collect_subchart_prop_values(
+    subcharts: list[ChartType], prop: str
+) -> list[Any]:
+    """Collect non-Undefined property values from all subcharts.
+
+    Returns list of values that are not Undefined.
+    """
+    values = []
+    for c in subcharts:
+        val = _get_subchart_prop(c, prop)
+        if val is not Undefined:
+            values.append(val)
+    return values
+
+
+def _check_prop_consistency(values: list[Any], prop: str) -> Any:
+    """Check if all property values are consistent.
+
+    Returns:
+        The consistent value if all values are the same
+        Undefined if values list is empty
+
+    Raises:
+        ValueError: if there are inconsistent values
+    """
+    if not values:
+        return Undefined
+    if all(v == values[0] for v in values[1:]):
+        return values[0]
+    msg = f"There are inconsistent values {values} for {prop}"
+    raise ValueError(msg)
+
+
+def _validate_subchart_props_against_parent(
+    chart: LayerChart, subcharts: list[ChartType], prop: str
+) -> bool:
+    """Validate that subchart properties are consistent with the parent chart's property.
+
+    Subchart must either:
+    - Not have the property
+    - Have Undefined value
+    - Have identical value to parent
+
+    Returns:
+        True if all subcharts are valid
+        False if there are inconsistent values
+    """
+    parent_value = chart[prop]
+    return all(
+        _get_subchart_prop(c, prop) in (Undefined, parent_value) for c in subcharts
+    )
+
+
+def _remove_layer_props(
     chart: LayerChart, subcharts: list[ChartType], layer_props: Iterable[str]
 ) -> tuple[dict[str, Any], list[ChartType]]:
-    def remove_prop(subchart: ChartType, prop: str) -> ChartType:
-        # If subchart is a UnitSpec, then subchart["height"] raises a KeyError
-        try:
-            if subchart[prop] is not Undefined:
-                subchart = subchart.copy()
-                subchart[prop] = Undefined
-        except KeyError:
-            pass
-        return subchart
+    """Remove and consolidate layer properties from subcharts to parent.
 
+    Properties that are consistent across subcharts will be moved to the parent.
+    """
     output_dict: dict[str, Any] = {}
 
     if not subcharts:
@@ -5404,35 +5552,19 @@ def _remove_layer_props(  # noqa: C901
 
     for prop in layer_props:
         if chart[prop] is Undefined:
-            # Top level does not have this prop.
-            # Check for consistent props within the subcharts.
-            values = []
-            for c in subcharts:
-                # If c is a UnitSpec, then c["height"] raises a KeyError.
-                try:
-                    val = c[prop]
-                    if val is not Undefined:
-                        values.append(val)
-                except KeyError:
-                    pass
-            if len(values) == 0:
-                pass
-            elif all(v == values[0] for v in values[1:]):
-                output_dict[prop] = values[0]
-            else:
-                msg = f"There are inconsistent values {values} for {prop}"
-                raise ValueError(msg)
-        elif all(
-            getattr(c, prop, Undefined) is Undefined or c[prop] == chart[prop]
-            for c in subcharts
-        ):
-            # Top level has this prop; subchart must either not have the prop
-            # or it must be Undefined or identical to proceed.
+            # Parent does not have this prop - check for consistency within subcharts
+            values = _collect_subchart_prop_values(subcharts, prop)
+            consistent_value = _check_prop_consistency(values, prop)
+            if consistent_value is not Undefined:
+                output_dict[prop] = consistent_value
+        elif _validate_subchart_props_against_parent(chart, subcharts, prop):
+            # Parent has this prop and all subcharts are valid
             output_dict[prop] = chart[prop]
         else:
             msg = f"There are inconsistent values for {prop}"
             raise ValueError(msg)
-        subcharts = [remove_prop(c, prop) for c in subcharts]
+
+        subcharts = [_remove_subchart_prop(c, prop) for c in subcharts]
 
     return output_dict, subcharts
 
