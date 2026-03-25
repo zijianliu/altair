@@ -209,19 +209,23 @@ _TSchemaBase = TypeVar("_TSchemaBase", bound=SchemaBase)
 
 # ------------------------------------------------------------------------
 # Data Utilities
-def _dataset_name(values: dict[str, Any] | list[str] | InlineDataset) -> str:
+
+def _generate_dataset_name(values: dict[str, Any] | list[str] | InlineDataset) -> str:
     """
-    Generate a unique hash of the data.
+    Generate a unique hash-based name for inline data values.
+
+    This function creates a deterministic name based on the content of the data,
+    which allows for deduplication of identical datasets across a visualization.
 
     Parameters
     ----------
     values : list, dict, core.InlineDataset
-        A representation of data values.
+        A representation of data values to hash.
 
     Returns
     -------
     name : string
-        A unique name generated from the hash of the values.
+        A unique name in the format "data-<hash>" or "empty" for empty data.
     """
     if isinstance(values, core.InlineDataset):
         values = values.to_dict()
@@ -232,13 +236,19 @@ def _dataset_name(values: dict[str, Any] | list[str] | InlineDataset) -> str:
     return "data-" + hsh
 
 
-def _consolidate_data(
-    data: ChartDataType | UrlData, context: dict[str, Any]
-) -> ChartDataType | NamedData | InlineData | UrlData:
+def _extract_inline_values(data: core.InlineData | dict[str, Any]) -> tuple[Any, dict[str, Any]]:
     """
-    If data is specified inline, then move it to context['datasets'].
+    Extract values and metadata from inline data structures.
 
-    This function will modify context in-place, and return a new version of data
+    Parameters
+    ----------
+    data : InlineData or dict
+        The inline data structure to extract from.
+
+    Returns
+    -------
+    tuple[Any, dict[str, Any]]
+        A tuple of (values, metadata_dict).
     """
     values: Any = Undefined
     kwds: dict = {}
@@ -250,13 +260,38 @@ def _consolidate_data(
             else:
                 values = data.values
             kwds = {"format": data.format}
-
     elif isinstance(data, dict) and ("name" not in data) and ("values" in data):
         values = data["values"]
         kwds = {k: v for k, v in data.items() if k != "values"}
 
+    return values, kwds
+
+
+def _consolidate_data(
+    data: ChartDataType | UrlData, context: dict[str, Any]
+) -> ChartDataType | NamedData | InlineData | UrlData:
+    """
+    Move inline data to context['datasets'] for top-level consolidation.
+
+    This function modifies the context in-place and returns a NamedData
+    reference that points to the consolidated dataset.
+
+    Parameters
+    ----------
+    data : ChartDataType | UrlData
+        The input data, potentially containing inline values.
+    context : dict[str, Any]
+        The context dictionary where datasets are stored.
+
+    Returns
+    -------
+    ChartDataType | NamedData | InlineData | UrlData
+        A NamedData reference if consolidation occurred, otherwise the original data.
+    """
+    values, kwds = _extract_inline_values(data)
+
     if not utils.is_undefined(values):
-        name = _dataset_name(values)
+        name = _generate_dataset_name(values)
         data = core.NamedData(name=name, **kwds)
         context.setdefault("datasets", {})[name] = values
 
@@ -630,26 +665,61 @@ def _get_predicate_expr(p: Parameter) -> Optional[_TestPredicateType]:
     return getattr(p.param, "expr", Undefined)
 
 
+def _create_selection_condition(
+    param: Parameter, empty: Optional[bool]
+) -> _Condition:
+    """Create a condition dict for a selection parameter."""
+    condition: _Condition = {"param": param.name}
+    if isinstance(empty, bool):
+        condition["empty"] = empty
+    elif isinstance(param.empty, bool):
+        condition["empty"] = param.empty
+    return condition
+
+
+def _create_test_condition(predicate: _TestPredicateType) -> _Condition:
+    """Create a condition dict with a test predicate."""
+    return {"test": predicate}
+
+
 def _predicate_to_condition(
     predicate: _PredicateType, *, empty: Optional[bool] = Undefined
 ) -> _Condition:
+    """
+    Convert a predicate to a condition dictionary.
+
+    Parameters
+    ----------
+    predicate : _PredicateType
+        The predicate to convert. Can be a Parameter, test predicate,
+        dict, or OperatorMixin expression.
+    empty : bool, optional
+        For selection parameters, whether empty selections return True.
+
+    Returns
+    -------
+    _Condition
+        The condition dictionary suitable for Vega-Lite spec.
+
+    Raises
+    ------
+    TypeError
+        If the predicate type is not recognized.
+    """
     condition: _Condition
+
     if isinstance(predicate, Parameter):
         predicate_expr = _get_predicate_expr(predicate)
         if predicate.param_type == "selection" or utils.is_undefined(predicate_expr):
-            condition = {"param": predicate.name}
-            if isinstance(empty, bool):
-                condition["empty"] = empty
-            elif isinstance(predicate.empty, bool):
-                condition["empty"] = predicate.empty
+            condition = _create_selection_condition(predicate, empty)
         else:
-            condition = {"test": predicate_expr}
+            condition = _create_test_condition(predicate_expr)
     elif _is_test_predicate(predicate):
-        condition = {"test": predicate}
+        condition = _create_test_condition(predicate)
     elif isinstance(predicate, dict):
         condition = predicate
     elif isinstance(predicate, _expr_core.OperatorMixin):
-        condition = {"test": predicate._to_expr()}
+        condition = _create_test_condition(predicate._to_expr())
     else:
         msg = (
             f"Expected a predicate, but got: {type(predicate).__name__!r}\n\n"
@@ -865,16 +935,36 @@ def _parse_when_compose(
     return t.cast("_expr_core.BinaryExpression", r)
 
 
-def _parse_when(
+def _compose_predicates(
     predicate: Optional[_PredicateType],
-    *more_predicates: _ComposablePredicateType,
-    empty: Optional[bool],
-    **constraints: _FieldEqualType,
-) -> _Condition:
-    composed: _PredicateType
+    more_predicates: tuple[_ComposablePredicateType, ...],
+    constraints: dict[str, _FieldEqualType],
+) -> _PredicateType:
+    """
+    Compose multiple predicates and constraints into a single predicate.
+
+    Parameters
+    ----------
+    predicate : Optional[_PredicateType]
+        The primary predicate, may be Undefined.
+    more_predicates : tuple
+        Additional predicates to combine with AND.
+    constraints : dict
+        Field equality constraints to convert to predicates.
+
+    Returns
+    -------
+    _PredicateType
+        The composed predicate.
+
+    Raises
+    ------
+    TypeError
+        If no predicates or constraints are provided.
+    """
     if utils.is_undefined(predicate):
         if more_predicates or constraints:
-            composed = _parse_when_compose(more_predicates, constraints)
+            return _parse_when_compose(more_predicates, constraints)
         else:
             msg = (
                 f"At least one predicate or constraint must be provided, "
@@ -883,9 +973,37 @@ def _parse_when(
             raise TypeError(msg)
     elif more_predicates or constraints:
         predicates = predicate, *more_predicates
-        composed = _parse_when_compose(predicates, constraints)
+        return _parse_when_compose(predicates, constraints)
     else:
-        composed = predicate
+        return predicate
+
+
+def _parse_when(
+    predicate: Optional[_PredicateType],
+    *more_predicates: _ComposablePredicateType,
+    empty: Optional[bool],
+    **constraints: _FieldEqualType,
+) -> _Condition:
+    """
+    Parse when clause arguments into a condition dictionary.
+
+    Parameters
+    ----------
+    predicate : Optional[_PredicateType]
+        The primary predicate for the condition.
+    *more_predicates : _ComposablePredicateType
+        Additional predicates to combine with AND.
+    empty : Optional[bool]
+        For selection parameters, whether empty selections return True.
+    **constraints : _FieldEqualType
+        Field equality constraints as keyword arguments.
+
+    Returns
+    -------
+    _Condition
+        The parsed condition dictionary.
+    """
+    composed = _compose_predicates(predicate, more_predicates, constraints)
     return _predicate_to_condition(composed, empty=empty)
 
 
@@ -5218,16 +5336,17 @@ def _view_name_for_param(subchart: ChartType, is_concat: bool) -> str:
     return ""
 
 
-def _combine_subchart_params(  # noqa: C901
-    params: Optional[Sequence[_Parameter]], subcharts: list[ChartType]
-) -> tuple[Optional[Sequence[_Parameter]], list[ChartType]]:
-    if utils.is_undefined(params):
-        params = []
-    # List of triples related to params, (param, dictionary minus views, views)
+def _initialize_param_info(
+    params: Sequence[_Parameter],
+) -> list[tuple[_Parameter, dict[str, Any], list[str]]]:
+    """
+    Initialize parameter info list from existing parameters.
+
+    Creates a list of tuples containing (parameter, dict_without_views, views).
+    Each param's views are copied to prevent mutation issues.
+    """
     param_info: list[tuple[_Parameter, dict[str, Any], list[str]]] = []
 
-    # Put parameters already found into `param_info`. Copy each param's views so we can
-    # mutate the list in the MERGE branch and so no two entries share the same list.
     for param in params:
         p = _prepare_to_lift(param)
         views = (
@@ -5239,6 +5358,139 @@ def _combine_subchart_params(  # noqa: C901
         )
         param_info.append((p, _viewless_dict(p), views))
 
+    return param_info
+
+
+def _assign_subchart_name(subchart: ChartType, index: int) -> None:
+    """Assign a unique name to a subchart based on its hash and index."""
+    if _needs_name(subchart):
+        base_name = subchart._get_view_hash_name()
+        subchart.name = f"{base_name}_{index}"
+
+
+def _disambiguate_facet_chart_name(subchart: ChartType, index: int) -> None:
+    """
+    Disambiguate FacetChart view names in concatenated charts.
+
+    FacetCharts in concat get the same content-hash view name;
+    this function appends the position to ensure uniqueness.
+    """
+    if not isinstance(subchart, FacetChart):
+        return
+
+    spec = subchart.spec
+    subchart.spec = spec.copy(deep=True)
+    spec = subchart.spec
+
+    if isinstance(spec, LayerChart) and spec.layer:
+        spec.layer[0].name = f"{_view_base_for_chart(spec.layer[0])}_{index}"
+    elif isinstance(spec, Chart):
+        spec.name = f"{_view_base_for_chart(spec)}_{index}"
+
+
+def _process_variable_param(
+    param: _Parameter,
+    param_dict: dict[str, Any],
+    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]],
+    found: bool,
+) -> bool:
+    """
+    Process a VariableParameter.
+
+    Returns True if the parameter was handled (should skip further processing).
+    """
+    if not isinstance(param, core.VariableParameter):
+        return False
+
+    if found:
+        return True  # Skip existing variable params
+
+    # New variable param
+    param_info.append((param, param_dict, []))
+    return True
+
+
+def _merge_or_append_param(
+    param: _Parameter,
+    param_dict: dict[str, Any],
+    view_to_add: str,
+    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]],
+    found: bool,
+) -> None:
+    """
+    Merge a parameter with an existing one or append as new.
+
+    Handles view assignment and deduplication warnings.
+    """
+    dlist = [d for _, d, _ in param_info]
+
+    # MERGE: start from param's views; APPEND: start from []
+    views_after = list(param.views or []) if found else []
+    if view_to_add and view_to_add not in views_after:
+        views_after.append(view_to_add)
+
+    if found:
+        merge_idx = dlist.index(param_dict)
+        _, _, old_views = param_info[merge_idx]
+        new_views = [v for v in views_after if v not in old_views]
+        old_views += new_views
+
+        # Warn when parameters get deduplicated
+        warnings.warn(
+            "Automatically deduplicated selection parameter with identical configuration. "
+            "If you want independent parameters, explicitly name them differently (e.g., "
+            "name='param1', name='param2'). See https://github.com/vega/altair/issues/3891",
+            category=UserWarning,
+            stacklevel=5,
+        )
+    else:
+        param_info.append((param, param_dict, views_after))
+
+
+def _finalize_params(
+    param_info: list[tuple[_Parameter, dict[str, Any], list[str]]],
+) -> Optional[Sequence[_Parameter]]:
+    """Assign views to parameters and return the final parameter list."""
+    for p, _, v in param_info:
+        if len(v) > 0:
+            p.views = v
+
+    subparams: Any = [p for p, _, _ in param_info]
+
+    if len(subparams) == 0:
+        return Undefined
+
+    return subparams
+
+
+def _combine_subchart_params(
+    params: Optional[Sequence[_Parameter]], subcharts: list[ChartType]
+) -> tuple[Optional[Sequence[_Parameter]], list[ChartType]]:
+    """
+    Combine parameters from parent and subcharts, handling deduplication.
+
+    This function:
+    1. Collects parameters from parent and all subcharts
+    2. Deduplicates parameters with identical configurations
+    3. Assigns view names to selection parameters
+    4. Lifts parameters to the parent level
+
+    Parameters
+    ----------
+    params : Optional[Sequence[_Parameter]]
+        Existing parameters at the parent level.
+    subcharts : list[ChartType]
+        The subcharts to extract parameters from.
+
+    Returns
+    -------
+    tuple[Optional[Sequence[_Parameter]], list[ChartType]]
+        The combined parameters and updated subcharts.
+    """
+    if utils.is_undefined(params):
+        params = []
+
+    param_info = _initialize_param_info(params)
     subcharts = [subchart.copy() for subchart in subcharts]
     is_concat = len(subcharts) > 1
 
@@ -5246,21 +5498,10 @@ def _combine_subchart_params(  # noqa: C901
         if (not hasattr(subchart, "params")) or (utils.is_undefined(subchart.params)):
             continue
 
-        if _needs_name(subchart):
-            # For concatenated charts, we need unique names even for identical charts
-            # Use the hash as a base but append the position to ensure uniqueness
-            base_name = subchart._get_view_hash_name()
-            subchart.name = f"{base_name}_{i}"
+        _assign_subchart_name(subchart, i)
 
-        # In concat, FacetCharts get the same content-hash view name; disambiguate by position.
-        if is_concat and isinstance(subchart, FacetChart):
-            spec = subchart.spec
-            subchart.spec = spec.copy(deep=True)
-            spec = subchart.spec
-            if isinstance(spec, LayerChart) and spec.layer:
-                spec.layer[0].name = f"{_view_base_for_chart(spec.layer[0])}_{i}"
-            elif isinstance(spec, Chart):
-                spec.name = f"{_view_base_for_chart(spec)}_{i}"
+        if is_concat:
+            _disambiguate_facet_chart_name(subchart, i)
 
         for param in subchart.params:
             p = _prepare_to_lift(param)
@@ -5269,49 +5510,16 @@ def _combine_subchart_params(  # noqa: C901
             dlist = [d for _, d, _ in param_info]
             found = pd in dlist
 
-            if isinstance(p, core.VariableParameter) and found:
+            if _process_variable_param(p, pd, param_info, found):
                 continue
 
-            if isinstance(p, core.VariableParameter) and not found:
-                param_info.append((p, pd, []))
-                continue
-
-            # At this stage in the loop, p must be a TopLevelSelectionParameter.
-            # Get this subchart's view name from the subchart only (not p.views: params can share lists).
+            # At this stage, p must be a TopLevelSelectionParameter
             view_to_add = _view_name_for_param(subchart, is_concat)
-            # MERGE: start from param's views; APPEND: start from [] so we don't pull in another param's views.
-            views_after = list(p.views or []) if found else []
-            if view_to_add and view_to_add not in views_after:
-                views_after.append(view_to_add)
-
-            if found:
-                merge_idx = dlist.index(pd)
-                _, _, old_views = param_info[merge_idx]
-                new_views = [v for v in views_after if v not in old_views]
-                old_views += new_views
-
-                # Warn when parameters get deduplicated
-                warnings.warn(
-                    "Automatically deduplicated selection parameter with identical configuration. "
-                    "If you want independent parameters, explicitly name them differently (e.g., "
-                    "name='param1', name='param2'). See https://github.com/vega/altair/issues/3891",
-                    category=UserWarning,
-                    stacklevel=5,
-                )
-            else:
-                param_info.append((p, pd, views_after))
+            _merge_or_append_param(p, pd, view_to_add, param_info, found)
 
         subchart.params = Undefined
 
-    for p, _, v in param_info:
-        if len(v) > 0:
-            p.views = v
-
-    subparams: Any = [p for p, _, _ in param_info]
-
-    if len(subparams) == 0:
-        subparams = Undefined
-
+    subparams = _finalize_params(param_info)
     return subparams, subcharts
 
 
